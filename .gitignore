@@ -1,2 +1,5 @@
 # Personal Claude Code settings (machine-specific, not part of the website)
 .claude/settings.local.json
+
+# Instructions for Claude Code (kept local, not published on the site)
+CLAUDE.md
