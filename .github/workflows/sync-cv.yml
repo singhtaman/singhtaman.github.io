@@ -7,6 +7,15 @@
 # Required repository secrets:
 #   OVERLEAF_TOKEN       Overleaf Git authentication token
 #   OVERLEAF_PROJECT_ID  ID from the project URL: overleaf.com/project/<ID>
+#
+# Security notes:
+#   - Third-party code (the LaTeX action and its container image) is pinned
+#     to exact versions, so it cannot change underneath us.
+#   - No credential is left on disk while the LaTeX container runs: checkout
+#     does not persist the GitHub token, the Overleaf token is passed as a
+#     one-off header (never written to .git/config), and the Overleaf .git
+#     folder is deleted before compiling. The GitHub token is only used in
+#     the final push step.
 
 name: Sync CV from Overleaf
 
@@ -25,8 +34,11 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
 
       - name: Fetch CV source from Overleaf
         id: src
@@ -34,8 +46,12 @@ jobs:
           OVERLEAF_TOKEN: ${{ secrets.OVERLEAF_TOKEN }}
           OVERLEAF_PROJECT_ID: ${{ secrets.OVERLEAF_PROJECT_ID }}
         run: |
-          git clone --depth 1 "https://git:${OVERLEAF_TOKEN}@git.overleaf.com/${OVERLEAF_PROJECT_ID}" cv-src
+          auth="$(printf 'git:%s' "${OVERLEAF_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          git -c "http.extraHeader=Authorization: Basic ${auth}" \
+            clone --depth 1 "https://git.overleaf.com/${OVERLEAF_PROJECT_ID}" cv-src
           rev="$(git -C cv-src rev-parse HEAD)"
+          rm -rf cv-src/.git
           echo "rev=${rev}" >> "$GITHUB_OUTPUT"
           if [ "$(cat doc/.cv_overleaf_rev 2>/dev/null)" = "${rev}" ]; then
             echo "Overleaf source unchanged (${rev}); nothing to do."
@@ -46,19 +62,26 @@ jobs:
 
       - name: Compile CV
         if: steps.src.outputs.changed == 'true'
-        uses: xu-cheng/latex-action@v3
+        uses: xu-cheng/latex-action@e2f99d4b3685b0da93f97e1b86ad8fab81105098 # v3
         with:
+          docker_image: ghcr.io/xu-cheng/texlive-full@sha256:c06416ebbc69c8e90e07d1f1a6f7a3f9b334e773daa3543ce879ea533317c3a7
           working_directory: cv-src
           root_file: main.tex
 
       - name: Commit updated CV
         if: steps.src.outputs.changed == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REV: ${{ steps.src.outputs.rev }}
         run: |
           cp cv-src/main.pdf doc/taman_CV.pdf
-          echo "${{ steps.src.outputs.rev }}" > doc/.cv_overleaf_rev
+          echo "${REV}" > doc/.cv_overleaf_rev
           rm -rf cv-src
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add doc/taman_CV.pdf doc/.cv_overleaf_rev
-          git commit -m "Update CV from Overleaf (${{ steps.src.outputs.rev }})"
-          git push
+          git commit -m "Update CV from Overleaf (${REV})"
+          remote="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          # main may have moved while the CV was compiling; replay on top of it.
+          git pull --rebase "${remote}" main
+          git push "${remote}" HEAD:main
